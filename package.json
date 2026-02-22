@@ -1,0 +1,20 @@
+{
+  "name": "stickers-generator-processor",
+  "version": "1.0.0",
+  "description": "Local processor for ComfyUI integration with Stickers Generator",
+  "main": "processor.js",
+  "scripts": {
+    "start": "node processor.js",
+    "start:cloud": "node processor.cloud.js"
+  },
+  "keywords": ["comfyui", "processor", "stickers"],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "ws": "^8.16.0",
+    "axios": "^1.6.5",
+    "form-data": "^4.0.0",
+    "dotenv": "^16.3.1"
+  }
+}
+
