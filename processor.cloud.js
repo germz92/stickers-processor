@@ -17,11 +17,15 @@ const API_BASE_URL = process.env.API_BASE_URL ||
 
 const PROCESSOR_SECRET = process.env.PROCESSOR_SECRET;
 const POLL_INTERVAL = parseInt(process.env.POLL_INTERVAL) || 10000; // 10 seconds
-const RUNPOD_POLL_INTERVAL = parseInt(process.env.RUNPOD_POLL_INTERVAL) || 5000; // 5 seconds
+const RUNPOD_POLL_INTERVAL = parseInt(process.env.RUNPOD_POLL_INTERVAL) || 2000; // 2 seconds (fast polling for ~6s jobs)
 const RUNPOD_TIMEOUT = parseInt(process.env.RUNPOD_TIMEOUT) || 300000; // 5 minutes
+const MAX_CONCURRENT = parseInt(process.env.MAX_CONCURRENT) || 3; // Max parallel RunPod jobs
 
 // Authentication token
 let authToken = null;
+
+// Track active jobs for parallel processing
+const activeJobs = new Set(); // Set of submission IDs currently being processed
 
 // Load workflow template
 let WORKFLOW_TEMPLATE;
@@ -152,7 +156,7 @@ async function waitForRunPodResult(jobId) {
 
             // Still running (IN_QUEUE or IN_PROGRESS)
             const elapsed = Math.round((Date.now() - startTime) / 1000);
-            console.log(`  ⏳ RunPod status: ${status} (${elapsed}s elapsed)`);
+            console.log(`  ⏳ [${jobId.substring(0, 8)}] RunPod status: ${status} (${elapsed}s elapsed)`);
 
             await new Promise(resolve => setTimeout(resolve, RUNPOD_POLL_INTERVAL));
         } catch (error) {
@@ -408,12 +412,11 @@ async function processSubmission(submission) {
     }
 }
 
-// Track if currently processing
-let isProcessing = false;
-
-// Poll for approved submissions
+// Poll for approved submissions (parallel processing)
 async function pollForSubmissions() {
-    if (isProcessing) return;
+    // How many slots are available?
+    const availableSlots = MAX_CONCURRENT - activeJobs.size;
+    if (availableSlots <= 0) return;
     
     try {
         const response = await axios.get(
@@ -423,18 +426,32 @@ async function pollForSubmissions() {
         const submissions = response.data;
         if (!submissions || submissions.length === 0) return;
         
-        console.log(`\n📬 Found ${submissions.length} submission(s) to process`);
+        // Filter out submissions we're already processing
+        const newSubmissions = submissions.filter(s => !activeJobs.has(s._id));
+        if (newSubmissions.length === 0) return;
         
-        isProcessing = true;
+        // Take up to availableSlots submissions
+        const batch = newSubmissions.slice(0, availableSlots);
         
-        try {
-            await processSubmission(submissions[0]);
-            console.log('✅ Processing complete, will check for more on next poll interval');
-        } finally {
-            isProcessing = false;
+        console.log(`\n📬 Found ${submissions.length} submission(s), picking up ${batch.length} (${activeJobs.size} active, ${MAX_CONCURRENT} max)`);
+        
+        // Fire all jobs in parallel (don't await — let them run concurrently)
+        for (const submission of batch) {
+            activeJobs.add(submission._id);
+            
+            // Process in background — don't block the poll loop
+            processSubmission(submission)
+                .then(() => {
+                    console.log(`✅ [${submission.name}] Complete`);
+                })
+                .catch((error) => {
+                    console.error(`❌ [${submission.name}] Unhandled error: ${error.message}`);
+                })
+                .finally(() => {
+                    activeJobs.delete(submission._id);
+                });
         }
     } catch (error) {
-        isProcessing = false;
         console.error('❌ Poll error:', error.message);
     }
 }
@@ -489,6 +506,8 @@ async function main() {
     console.log(`   RunPod Endpoint: ${RUNPOD_ENDPOINT_ID}`);
     console.log(`   API: ${API_BASE_URL}`);
     console.log(`   RunPod Timeout: ${RUNPOD_TIMEOUT / 1000}s`);
+    console.log(`   RunPod Poll Interval: ${RUNPOD_POLL_INTERVAL}ms`);
+    console.log(`   Max Concurrent Jobs: ${MAX_CONCURRENT}`);
     console.log(`   Processor Secret: ${PROCESSOR_SECRET.substring(0, 4)}****`);
     
     // Test RunPod connection
