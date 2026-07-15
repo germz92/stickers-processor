@@ -2,6 +2,8 @@ const axios = require('axios');
 const FormData = require('form-data');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
 require('dotenv').config({ path: process.env.ENV_FILE || '.env.cloud' });
 
 // Configuration
@@ -19,7 +21,24 @@ const PROCESSOR_SECRET = process.env.PROCESSOR_SECRET;
 const POLL_INTERVAL = parseInt(process.env.POLL_INTERVAL) || 10000; // 10 seconds
 const RUNPOD_POLL_INTERVAL = parseInt(process.env.RUNPOD_POLL_INTERVAL) || 2000; // 2 seconds (fast polling for ~6s jobs)
 const RUNPOD_TIMEOUT = parseInt(process.env.RUNPOD_TIMEOUT) || 300000; // 5 minutes
-const MAX_CONCURRENT = parseInt(process.env.MAX_CONCURRENT) || 3; // Max parallel RunPod jobs
+const MAX_CONCURRENT = parseInt(process.env.MAX_CONCURRENT) || 5; // Max parallel RunPod jobs (match worker count)
+
+// S3: upload results directly so we skip the base64 hop through the backend.
+// Falls back to sending base64 to the backend if these aren't configured.
+const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
+const S3_BUCKET_NAME = process.env.S3_BUCKET_NAME;
+const s3DirectUploadEnabled = Boolean(
+    S3_BUCKET_NAME && process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY
+);
+const s3Client = s3DirectUploadEnabled
+    ? new S3Client({
+        region: AWS_REGION,
+        credentials: {
+            accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+            secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY
+        }
+    })
+    : null;
 
 // Authentication token
 let authToken = null;
@@ -77,6 +96,22 @@ async function authenticateProcessor() {
         console.error('❌ Failed to authenticate with backend:', error.message);
         return false;
     }
+}
+
+// Upload a generated result image directly to S3, returning its public URL.
+// Results are PNGs (transparent background from RMBG), so store them as PNG.
+async function uploadResultToS3(base64Data) {
+    const base64 = base64Data.replace(/^data:image\/\w+;base64,/, '');
+    const buffer = Buffer.from(base64, 'base64');
+    const key = `results/${Date.now()}-${crypto.randomBytes(8).toString('hex')}.png`;
+    await s3Client.send(new PutObjectCommand({
+        Bucket: S3_BUCKET_NAME,
+        Key: key,
+        Body: buffer,
+        ContentType: 'image/png',
+        CacheControl: 'max-age=31536000'
+    }));
+    return `https://${S3_BUCKET_NAME}.s3.${AWS_REGION}.amazonaws.com/${key}`;
 }
 
 // Download image from URL and convert to base64
@@ -328,9 +363,27 @@ async function processSubmission(submission) {
         }
         
         await addLog(submission._id, `Received ${images.length} images, uploading to S3...`, 'info');
-        
+
+        // Upload results directly to S3 (in parallel) and send only URLs to the
+        // backend. This skips shipping several MB of base64 through an extra hop
+        // and re-uploading on the backend. Falls back to base64 if S3 isn't set.
+        let payloadImages = images;
+        if (s3DirectUploadEnabled) {
+            try {
+                payloadImages = await Promise.all(images.map(async (img) => ({
+                    url: await uploadResultToS3(img.data),
+                    filename: img.filename,
+                    createdAt: img.createdAt || new Date()
+                })));
+                console.log(`  ☁️  Uploaded ${payloadImages.length} images directly to S3`);
+            } catch (s3Error) {
+                console.error(`  ⚠️  Direct S3 upload failed, falling back to base64: ${s3Error.message}`);
+                payloadImages = images;
+            }
+        }
+
         // Update submission with generated images (with retry logic)
-        console.log(`  📤 Updating submission ${submission._id} with ${images.length} images...`);
+        console.log(`  📤 Updating submission ${submission._id} with ${payloadImages.length} images...`);
         
         let updateSuccess = false;
         const retryAttempts = 3;
@@ -341,11 +394,11 @@ async function processSubmission(submission) {
                     `${API_BASE_URL}/submissions/${submission._id}/images`,
                     {
                         processorSecret: PROCESSOR_SECRET,
-                        generatedImages: images
+                        generatedImages: payloadImages
                     },
                     {
                         headers: { 'Content-Type': 'application/json' },
-                        timeout: 180000 // 3 minute timeout for S3 upload
+                        timeout: 180000 // 3 minute timeout (S3 fallback path)
                     }
                 );
                 
