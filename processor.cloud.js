@@ -524,13 +524,46 @@ async function resetStuckSubmissions() {
     }
 }
 
-// Send heartbeat
+// Fetch RunPod worker readiness for the admin UI (warm vs cold-start messaging)
+async function fetchRunPodHealth() {
+    try {
+        const response = await axios.get(`${RUNPOD_BASE_URL}/health`, {
+            headers: { 'Authorization': `Bearer ${RUNPOD_API_KEY}` },
+            timeout: 8000
+        });
+        const workers = response.data?.workers || {};
+        return {
+            workers: {
+                ready: workers.ready || 0,
+                running: workers.running || 0,
+                initializing: workers.initializing || workers.starting || 0,
+                idle: workers.idle || 0,
+                throttled: workers.throttled || 0
+            },
+            jobs: response.data?.jobs || undefined,
+            checkedAt: new Date().toISOString()
+        };
+    } catch (error) {
+        return {
+            error: error.message,
+            checkedAt: new Date().toISOString()
+        };
+    }
+}
+
+// Send heartbeat (includes RunPod worker counts when available)
 async function sendHeartbeat() {
     try {
-        await axios.post(`${API_BASE_URL}/processor/heartbeat`, {}, {
+        const runpod = await fetchRunPodHealth();
+        await axios.post(`${API_BASE_URL}/processor/heartbeat`, { runpod }, {
             headers: { 'Authorization': `Bearer ${authToken}` }
         });
-        console.log('💓 Heartbeat sent');
+        if (runpod.error) {
+            console.log(`💓 Heartbeat sent (RunPod health unavailable: ${runpod.error})`);
+        } else {
+            const w = runpod.workers || {};
+            console.log(`💓 Heartbeat sent (RunPod ready=${w.ready || 0} running=${w.running || 0} init=${w.initializing || 0})`);
+        }
     } catch (error) {
         console.error('❌ Failed to send heartbeat:', error.message);
     }
